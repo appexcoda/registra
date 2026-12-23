@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/unicode"
 	"golang.org/x/text/transform"
 )
@@ -163,7 +165,9 @@ func extractGuitarProGpxMetadata(filePath string, metadata *FileMetadata) error 
 
 func parseScoreGpif(reader io.Reader, metadata *FileMetadata) error {
 	var gpif GPIF
-	if err := xml.NewDecoder(reader).Decode(&gpif); err != nil {
+	decoder := xml.NewDecoder(reader)
+	decoder.CharsetReader = charsetReader
+	if err := decoder.Decode(&gpif); err != nil {
 		return err
 	}
 
@@ -173,6 +177,24 @@ func parseScoreGpif(reader io.Reader, metadata *FileMetadata) error {
 	metadata.Album = strings.TrimSpace(gpif.Score.Album)
 
 	return nil
+}
+
+func charsetReader(charset string, input io.Reader) (io.Reader, error) {
+	data, err := io.ReadAll(input)
+	if err != nil {
+		return nil, err
+	}
+	if utf8.Valid(data) {
+		return bytes.NewReader(data), nil
+	}
+
+	switch strings.ToLower(charset) {
+	case "iso-8859-1", "latin-1", "latin1", "windows-1252", "cp1252":
+		return charmap.Windows1252.NewDecoder().Reader(bytes.NewReader(data)), nil
+	case "iso-8859-5", "windows-1251", "cp1251":
+		return charmap.Windows1251.NewDecoder().Reader(bytes.NewReader(data)), nil
+	}
+	return bytes.NewReader(data), nil
 }
 
 func calculateFileHash(filePath string) (string, error) {
@@ -234,19 +256,18 @@ func parseMusicXML(reader io.Reader, metadata *FileMetadata) error {
 	}
 
 	if isUTF16 {
-		utf16Decoder := unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder()
+		endian := unicode.LittleEndian
+		if len(fullContent) >= 4 && fullContent[0] == 0x00 && fullContent[2] == 0x00 {
+			endian = unicode.BigEndian
+		}
+		utf16Decoder := unicode.UTF16(endian, unicode.UseBOM).NewDecoder()
 		decodedReader = transform.NewReader(bytes.NewReader(fullContent), utf16Decoder)
 	} else {
 		decodedReader = bytes.NewReader(fullContent)
 	}
 
 	decoder := xml.NewDecoder(decodedReader)
-	decoder.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
-		if strings.EqualFold(charset, "UTF-16") || strings.EqualFold(charset, "UTF-16LE") || strings.EqualFold(charset, "UTF-16BE") {
-			return input, nil
-		}
-		return input, nil
-	}
+	decoder.CharsetReader = charsetReader
 
 	var score MusicXMLScore
 	if err := decoder.Decode(&score); err != nil {

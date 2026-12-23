@@ -27,13 +27,13 @@ func NewAuth(certsDir string) (*Auth, error) {
 	}
 
 	keyFilePath := filepath.Join(certsDir, "api_key.txt")
-	fileKey, err := os.ReadFile(keyFilePath)
-	if err == nil {
-		apiKey = strings.TrimSpace(string(fileKey))
-		return &Auth{apiKey: apiKey}, nil
+	if fileKey, err := os.ReadFile(keyFilePath); err == nil {
+		if apiKey = strings.TrimSpace(string(fileKey)); apiKey != "" {
+			return &Auth{apiKey: apiKey}, nil
+		}
 	}
 
-	apiKey, err = generateAPIKey()
+	apiKey, err := generateAPIKey()
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate API key: %v", err)
 	}
@@ -71,7 +71,7 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 			providedKey = c.Value
 		}
 
-		if !constantTimeCompareKeys(providedKey, a.apiKey) {
+		if a.apiKey == "" || !constantTimeCompareKeys(providedKey, a.apiKey) {
 			respondError(w, http.StatusUnauthorized, "invalid or missing API key")
 			return
 		}

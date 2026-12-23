@@ -2,11 +2,13 @@ package main
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"os/exec"
@@ -21,10 +23,11 @@ import (
 )
 
 const (
-	maxUploadSize      = 100 << 20
-	rateLimitPerSecond = 100
-	rateLimitBurst     = 10
-	tempHashBytes      = 16
+	uploadMemoryThreshold = 100 << 20
+	rateLimitPerSecond    = 100
+	rateLimitBurst        = 10
+	rateLimitIdleTime     = 10 * time.Minute
+	tempHashBytes         = 16
 )
 
 var (
@@ -55,44 +58,54 @@ func NewHandlers(db *DB, indexer *Indexer, uploadPathGP, uploadPathPDF, uploadPa
 	}
 }
 
+type clientLimiter struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
 type RateLimiter struct {
-	limiters map[string]*rate.Limiter
-	mu       sync.RWMutex
-	rate     rate.Limit
-	burst    int
+	limiters  map[string]*clientLimiter
+	mu        sync.Mutex
+	rate      rate.Limit
+	burst     int
+	lastSweep time.Time
 }
 
 func NewRateLimiter(r rate.Limit, b int) *RateLimiter {
 	return &RateLimiter{
-		limiters: make(map[string]*rate.Limiter),
-		rate:     r,
-		burst:    b,
+		limiters:  make(map[string]*clientLimiter),
+		rate:      r,
+		burst:     b,
+		lastSweep: time.Now(),
 	}
 }
 
-func (rl *RateLimiter) getLimiter(ip string) *rate.Limiter {
-	rl.mu.RLock()
-	limiter, exists := rl.limiters[ip]
-	rl.mu.RUnlock()
-
-	if exists {
-		return limiter
-	}
+func (rl *RateLimiter) Allow(ip string) bool {
+	now := time.Now()
 
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	if limiter, exists := rl.limiters[ip]; exists {
-		return limiter
+	client, exists := rl.limiters[ip]
+	if !exists {
+		if now.Sub(rl.lastSweep) >= rateLimitIdleTime {
+			rl.sweep(now)
+		}
+		client = &clientLimiter{limiter: rate.NewLimiter(rl.rate, rl.burst)}
+		rl.limiters[ip] = client
 	}
+	client.lastSeen = now
 
-	limiter = rate.NewLimiter(rl.rate, rl.burst)
-	rl.limiters[ip] = limiter
-	return limiter
+	return client.limiter.Allow()
 }
 
-func (rl *RateLimiter) Allow(ip string) bool {
-	return rl.getLimiter(ip).Allow()
+func (rl *RateLimiter) sweep(now time.Time) {
+	rl.lastSweep = now
+	for ip, client := range rl.limiters {
+		if now.Sub(client.lastSeen) >= rateLimitIdleTime {
+			delete(rl.limiters, ip)
+		}
+	}
 }
 
 func (h *Handlers) RateLimitMiddleware(next http.Handler) http.Handler {
@@ -226,9 +239,9 @@ func (h *Handlers) Search(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) Upload(w http.ResponseWriter, r *http.Request) {
 	requestID := GetRequestID(r)
 
-	if err := r.ParseMultipartForm(maxUploadSize); err != nil {
-		AppLogger.WarnWithID(requestID, "File too large")
-		respondError(w, http.StatusBadRequest, "file too large")
+	if err := r.ParseMultipartForm(uploadMemoryThreshold); err != nil {
+		AppLogger.WarnWithID(requestID, "Invalid multipart body: %v", err)
+		respondError(w, http.StatusBadRequest, "invalid multipart body")
 		return
 	}
 
@@ -285,13 +298,10 @@ func (h *Handlers) Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cleanupTemp := true
 	defer func() {
 		tempFile.Close()
-		if cleanupTemp {
-			if _, err := os.Stat(tempPath); err == nil {
-				os.Remove(tempPath)
-			}
+		if err := os.Remove(tempPath); err != nil {
+			AppLogger.WarnWithID(requestID, "Failed to remove temp file %s: %v", tempPath, err)
 		}
 	}()
 
@@ -380,13 +390,11 @@ func (h *Handlers) Upload(w http.ResponseWriter, r *http.Request) {
 	tempFileRead.Close()
 	destFile.Close()
 
-	cleanupTemp = false
-
 	if err := h.indexer.IndexFile(destPath); err != nil {
-		if errors.Is(err, ErrDuplicateFile) {
-			existingPath := strings.TrimPrefix(err.Error(), "duplicate file: ")
+		var dup *duplicateFileError
+		if errors.As(err, &dup) {
 			AppLogger.InfoWithID(requestID, "Uploaded file has duplicate content: %s (identical to %s)",
-				destPath, existingPath)
+				destPath, dup.existingPath)
 		} else {
 			AppLogger.ErrorWithID(requestID, "Failed to index uploaded file: %v", err)
 		}
@@ -414,10 +422,8 @@ func (h *Handlers) Download(w http.ResponseWriter, r *http.Request) {
 	requestID := GetRequestID(r)
 	id := chi.URLParam(r, "id")
 
-	file, err := h.db.GetFileByID(id)
-	if err != nil {
-		AppLogger.WarnWithID(requestID, "File not found: id=%s", id)
-		respondError(w, http.StatusNotFound, "File not found")
+	file, ok := h.fileByID(w, r, id)
+	if !ok {
 		return
 	}
 
@@ -429,7 +435,7 @@ func (h *Handlers) Download(w http.ResponseWriter, r *http.Request) {
 
 	AppLogger.InfoWithID(requestID, "Download: id=%s file=%s", id, file.FileName)
 
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, file.FileName))
+	w.Header().Set("Content-Disposition", contentDisposition("attachment", file.FileName))
 	w.Header().Set("Content-Type", "application/octet-stream")
 
 	http.ServeFile(w, r, file.FilePath)
@@ -439,10 +445,8 @@ func (h *Handlers) Preview(w http.ResponseWriter, r *http.Request) {
 	requestID := GetRequestID(r)
 	id := chi.URLParam(r, "id")
 
-	file, err := h.db.GetFileByID(id)
-	if err != nil {
-		AppLogger.WarnWithID(requestID, "File not found: id=%s", id)
-		respondError(w, http.StatusNotFound, "File not found")
+	file, ok := h.fileByID(w, r, id)
+	if !ok {
 		return
 	}
 
@@ -474,7 +478,7 @@ func (h *Handlers) Preview(w http.ResponseWriter, r *http.Request) {
 
 		defer os.Remove(outputPath)
 
-		cmd := exec.Command(h.mscorePath, file.FilePath, "-o", outputFileName)
+		cmd := exec.CommandContext(r.Context(), h.mscorePath, file.FilePath, "-o", outputFileName)
 		cmd.Dir = tempDir
 
 		if err := cmd.Run(); err != nil {
@@ -493,7 +497,7 @@ func (h *Handlers) Preview(w http.ResponseWriter, r *http.Request) {
 		AppLogger.InfoWithID(requestID, "Preview conversion successful: %s", file.FileName)
 
 		w.Header().Set("Content-Type", "application/vnd.recordare.musicxml+xml")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, strings.Replace(file.FileName, ".mscz", ".musicxml", 1)))
+		w.Header().Set("Content-Disposition", contentDisposition("inline", musicxmlName(file.FileName)))
 		w.WriteHeader(http.StatusOK)
 		w.Write(outputData)
 		return
@@ -501,7 +505,7 @@ func (h *Handlers) Preview(w http.ResponseWriter, r *http.Request) {
 
 	AppLogger.InfoWithID(requestID, "Preview: id=%s file=%s", id, file.FileName)
 
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, file.FileName))
+	w.Header().Set("Content-Disposition", contentDisposition("inline", file.FileName))
 	w.Header().Set("Content-Type", "application/octet-stream")
 
 	http.ServeFile(w, r, file.FilePath)
@@ -511,10 +515,8 @@ func (h *Handlers) Delete(w http.ResponseWriter, r *http.Request) {
 	requestID := GetRequestID(r)
 	id := chi.URLParam(r, "id")
 
-	file, err := h.db.GetFileByID(id)
-	if err != nil {
-		AppLogger.WarnWithID(requestID, "File not found for deletion: id=%s", id)
-		respondError(w, http.StatusNotFound, "File not found")
+	file, ok := h.fileByID(w, r, id)
+	if !ok {
 		return
 	}
 
@@ -524,8 +526,10 @@ func (h *Handlers) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := os.Remove(file.FilePath); err != nil {
-		AppLogger.WarnWithID(requestID, "Failed to delete file from disk: %v", err)
+	if err := os.Remove(file.FilePath); err != nil && !os.IsNotExist(err) {
+		AppLogger.ErrorWithID(requestID, "Failed to delete file from disk: %v", err)
+		respondError(w, http.StatusInternalServerError, "Failed to delete file")
+		return
 	}
 
 	if err := h.db.DeleteFile(id); err != nil {
@@ -573,6 +577,36 @@ func respondError(w http.ResponseWriter, status int, message string) {
 	json.NewEncoder(w).Encode(map[string]string{
 		"error": message,
 	})
+}
+
+func (h *Handlers) fileByID(w http.ResponseWriter, r *http.Request, id string) (*FileMetadata, bool) {
+	file, err := h.db.GetFileByID(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		AppLogger.WarnWithID(GetRequestID(r), "File not found: id=%s", id)
+		respondError(w, http.StatusNotFound, "File not found")
+		return nil, false
+	}
+	if err != nil {
+		AppLogger.ErrorWithID(GetRequestID(r), "Failed to load file id=%s: %v", id, err)
+		respondError(w, http.StatusInternalServerError, "Failed to load file")
+		return nil, false
+	}
+	return file, true
+}
+
+func contentDisposition(kind, name string) string {
+	disposition := mime.FormatMediaType(kind, map[string]string{"filename": name})
+	extended := strings.TrimPrefix(disposition, kind+"; ")
+	if !strings.HasPrefix(extended, "filename*=") {
+		return disposition
+	}
+
+	legacy := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(name)
+	return fmt.Sprintf(`%s; filename="%s"; %s`, kind, legacy, extended)
+}
+
+func musicxmlName(fileName string) string {
+	return strings.TrimSuffix(fileName, filepath.Ext(fileName)) + ".musicxml"
 }
 
 func validateFilename(filename string) error {
@@ -648,9 +682,9 @@ func (h *Handlers) ConvertMSCZ(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := r.ParseMultipartForm(maxUploadSize); err != nil {
-		AppLogger.WarnWithID(requestID, "File too large")
-		respondError(w, http.StatusBadRequest, "file too large")
+	if err := r.ParseMultipartForm(uploadMemoryThreshold); err != nil {
+		AppLogger.WarnWithID(requestID, "Invalid multipart body: %v", err)
+		respondError(w, http.StatusBadRequest, "invalid multipart body")
 		return
 	}
 
@@ -701,7 +735,7 @@ func (h *Handlers) ConvertMSCZ(w http.ResponseWriter, r *http.Request) {
 	}
 	inputFile.Close()
 
-	cmd := exec.Command(h.mscorePath, inputFileName, "-o", outputFileName)
+	cmd := exec.CommandContext(r.Context(), h.mscorePath, inputFileName, "-o", outputFileName)
 	cmd.Dir = tempDir
 
 	if err := cmd.Run(); err != nil {
@@ -720,7 +754,7 @@ func (h *Handlers) ConvertMSCZ(w http.ResponseWriter, r *http.Request) {
 	AppLogger.InfoWithID(requestID, "MSCZ conversion successful: %s", header.Filename)
 
 	w.Header().Set("Content-Type", "application/vnd.recordare.musicxml+xml")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, strings.Replace(header.Filename, ".mscz", ".musicxml", 1)))
+	w.Header().Set("Content-Disposition", contentDisposition("attachment", musicxmlName(header.Filename)))
 	w.WriteHeader(http.StatusOK)
 	w.Write(outputData)
 }

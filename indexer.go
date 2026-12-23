@@ -26,6 +26,18 @@ type writeRequest struct {
 	path     string
 }
 
+type duplicateFileError struct {
+	existingPath string
+}
+
+func (e *duplicateFileError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrDuplicateFile, e.existingPath)
+}
+
+func (e *duplicateFileError) Unwrap() error {
+	return ErrDuplicateFile
+}
+
 type Indexer struct {
 	db           *DB
 	rootPaths    []string
@@ -33,6 +45,7 @@ type Indexer struct {
 	concurrency  int
 	writeQueue   chan writeRequest
 	writerDone   chan struct{}
+	stopWriter   chan struct{}
 	scanning     atomic.Bool
 
 	metrics struct {
@@ -58,6 +71,7 @@ func NewIndexer(db *DB, rootPaths []string, concurrency int) *Indexer {
 		concurrency:  concurrency,
 		writeQueue:   make(chan writeRequest, writeQueueSize),
 		writerDone:   make(chan struct{}),
+		stopWriter:   make(chan struct{}),
 	}
 
 	go idx.writerWorker()
@@ -97,28 +111,39 @@ func (idx *Indexer) writerWorker() {
 		}
 	}
 
+	enqueue := func(req writeRequest) {
+		if req.isDelete {
+			deleteBatch = append(deleteBatch, req.path)
+			if len(deleteBatch) >= batchDeleteSize {
+				flush()
+			}
+			return
+		}
+
+		insertBatch = append(insertBatch, req.metadata)
+		if len(insertBatch) >= batchInsertSize {
+			flush()
+		}
+	}
+
 	for {
 		select {
-		case req, ok := <-idx.writeQueue:
-			if !ok {
-				flush()
-				return
-			}
-
-			if req.isDelete {
-				deleteBatch = append(deleteBatch, req.path)
-				if len(deleteBatch) >= batchDeleteSize {
-					flush()
-				}
-			} else {
-				insertBatch = append(insertBatch, req.metadata)
-				if len(insertBatch) >= batchInsertSize {
-					flush()
-				}
-			}
+		case req := <-idx.writeQueue:
+			enqueue(req)
 
 		case <-ticker.C:
 			flush()
+
+		case <-idx.stopWriter:
+			for {
+				select {
+				case req := <-idx.writeQueue:
+					enqueue(req)
+				default:
+					flush()
+					return
+				}
+			}
 		}
 	}
 }
@@ -143,11 +168,16 @@ func (idx *Indexer) InitialScan() error {
 	}
 
 	var fsFiles []string
+	var unreadable []string
 	var mu sync.Mutex
 
 	for _, rootPath := range idx.rootPaths {
-		err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, err error) error {
+		filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
+				mu.Lock()
+				unreadable = append(unreadable, filepath.Clean(path))
+				mu.Unlock()
+				AppLogger.Warn("Cannot read %s: %v (indexed files under it are kept)", path, err)
 				return nil
 			}
 
@@ -166,10 +196,6 @@ func (idx *Indexer) InitialScan() error {
 
 			return nil
 		})
-
-		if err != nil {
-			AppLogger.Error("Error scanning %s: %v", rootPath, err)
-		}
 	}
 
 	fsMap := make(map[string]bool)
@@ -192,7 +218,7 @@ func (idx *Indexer) InitialScan() error {
 
 	var toDelete []string
 	for path := range dbMap {
-		if !fsMap[path] {
+		if !fsMap[path] && !isUnderAnyPath(path, unreadable) {
 			toDelete = append(toDelete, path)
 		}
 	}
@@ -226,11 +252,10 @@ func (idx *Indexer) processConcurrently(files []string) {
 	var processed atomic.Int32
 
 	for _, path := range files {
+		sem <- struct{}{}
 		wg.Add(1)
 		go func(p string) {
 			defer wg.Done()
-
-			sem <- struct{}{}
 			defer func() { <-sem }()
 
 			metadata, err := ExtractMetadata(p)
@@ -262,19 +287,26 @@ func (idx *Indexer) processConcurrently(files []string) {
 	wg.Wait()
 }
 
-func (idx *Indexer) StartPeriodicScan() {
+func (idx *Indexer) StartPeriodicScan() func() {
+	done := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(scanInterval)
 		defer ticker.Stop()
 
-		for range ticker.C {
-			if err := idx.InitialScan(); err != nil {
-				AppLogger.Error("Periodic scan error: %v", err)
+		for {
+			select {
+			case <-ticker.C:
+				if err := idx.InitialScan(); err != nil {
+					AppLogger.Error("Periodic scan error: %v", err)
+				}
+			case <-done:
+				return
 			}
 		}
 	}()
 
 	AppLogger.Info("Periodic scan started (interval: %v)", scanInterval)
+	return func() { close(done) }
 }
 
 func (idx *Indexer) IndexFile(path string) error {
@@ -287,7 +319,7 @@ func (idx *Indexer) IndexFile(path string) error {
 		exists, existingPath, _ := idx.db.FileExistsByHash(metadata.FileHash)
 		if exists && existingPath != metadata.FilePath {
 			if _, err := os.Stat(existingPath); err == nil {
-				return fmt.Errorf("%w: %s", ErrDuplicateFile, existingPath)
+				return &duplicateFileError{existingPath: existingPath}
 			}
 		}
 	}
@@ -312,6 +344,16 @@ func (idx *Indexer) IsValidPath(filePath string) bool {
 	return false
 }
 
+func isUnderAnyPath(path string, dirs []string) bool {
+	for _, dir := range dirs {
+		if path == dir || strings.HasPrefix(path, dir+string(filepath.Separator)) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (idx *Indexer) GetMetrics() map[string]interface{} {
 	return map[string]interface{}{
 		"queue_depth":     len(idx.writeQueue),
@@ -325,7 +367,7 @@ func (idx *Indexer) GetMetrics() map[string]interface{} {
 
 func (idx *Indexer) Close() error {
 	AppLogger.Info("Closing indexer, flushing write queue...")
-	close(idx.writeQueue)
+	close(idx.stopWriter)
 	<-idx.writerDone
 	AppLogger.Info("Write queue flushed")
 	return nil

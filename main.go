@@ -1,16 +1,22 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
+
+const shutdownTimeout = 30 * time.Second
 
 func main() {
 	logLevel := getEnv("LOG_LEVEL", "info")
@@ -77,6 +83,11 @@ func main() {
 	}
 
 	port := getEnv("PORT", "8443")
+
+	if err := checkPort(":" + port); err != nil {
+		AppLogger.Error("Server error: %v", err)
+		os.Exit(1)
+	}
 
 	if err := validateUploadPaths(uploadPathGP, uploadPathPDF, uploadPathMSCZ, uploadPathMXML, validPaths); err != nil {
 		AppLogger.Error("%v", err)
@@ -193,7 +204,7 @@ func main() {
 	}
 
 	AppLogger.Info("Starting periodic scanner (scans every %v)", time.Minute)
-	indexer.StartPeriodicScan()
+	stopScan := indexer.StartPeriodicScan()
 
 	mscorePath := getEnv("MSCORE", "")
 	handlers := NewHandlers(db, indexer, uploadPathGP, uploadPathPDF, uploadPathMSCZ, uploadPathMXML, mscorePath)
@@ -203,28 +214,78 @@ func main() {
 
 	r := newRouter(auth, handlers, enableWeb)
 
-	server := &http.Server{
-		Addr:         ":" + port,
-		Handler:      r,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
-	}
+	server := newServer(":"+port, r)
 
 	if err := GenerateConnectionQR(mainIP, auth.GetKey(), port); err != nil {
 		AppLogger.Warn("Failed to generate QR code: %v", err)
 	}
 
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		AppLogger.Error("Server error: %v", err)
+		os.Exit(1)
+	}
+
+	listenErr := make(chan error, 1)
+	go func() {
+		listenErr <- server.ServeTLS(listener, certPath, keyPath)
+	}()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+
 	AppLogger.Info("Starting HTTPS server on https://%s:%s", mainIP, port)
-	AppLogger.Error("Server error: %v", server.ListenAndServeTLS(certPath, keyPath))
+	os.Exit(runServer(server, listenErr, sig, func() {
+		stopScan()
+		indexer.Close()
+		if err := db.Close(); err != nil {
+			AppLogger.Error("Failed to close database: %v", err)
+		}
+	}))
+}
+
+func checkPort(addr string) error {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return listener.Close()
+}
+
+func newServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
+func runServer(server *http.Server, listenErr <-chan error, sig chan os.Signal, stop func()) int {
+	select {
+	case err := <-listenErr:
+		AppLogger.Error("Server error: %v", err)
+		stop()
+		return 1
+	case <-sig:
+		signal.Stop(sig)
+		AppLogger.Info("Shutdown signal received")
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			AppLogger.Error("Shutdown error: %v", err)
+		}
+		stop()
+		return 0
+	}
 }
 
 func newRouter(auth *Auth, handlers *Handlers, web bool) *chi.Mux {
 	r := chi.NewRouter()
-	r.Use(middleware.Recoverer)
-	r.Use(middleware.Timeout(60 * time.Second))
 	r.Use(RequestIDMiddleware)
 	r.Use(LoggingMiddleware)
+	r.Use(middleware.Recoverer)
+	r.Use(middleware.Timeout(60 * time.Second))
 	r.Use(handlers.RateLimitMiddleware)
 
 	r.Route("/api/v1", func(r chi.Router) {

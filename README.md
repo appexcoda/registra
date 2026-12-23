@@ -97,6 +97,12 @@ set PORT=8443
 registra.exe
 ```
 
+### Stopping
+
+Send `SIGINT` or `SIGTERM` (Ctrl+C). The server stops accepting connections, lets running requests finish (up to 30 seconds), writes pending index batches, and closes the database. A second Ctrl+C ends the process at once. A service wrapper must give the process at least 30 seconds to exit after it sends the stop signal.
+
+A failed start (for example, the port is in use) logs `Server error: ...` and exits with code 1, so a service manager can restart it. The port is checked before the first scan.
+
 ## Web Interface
 
 The web interface is off by default. Start Registra with `ENABLE_WEB=true` and open `https://<server-ip>:<port>/` in a browser. Accept the warning for the self-signed certificate.
@@ -411,6 +417,14 @@ Deletes the file with the given ID from both filesystem and database.
 }
 ```
 
+**Error Response (500) - File could not be removed:**
+```json
+{
+  "error": "Failed to delete file"
+}
+```
+Another process still uses the file (on Windows, typically an open viewer). The database row stays, so you can retry the request.
+
 ### Trigger Scan
 
 ```http
@@ -565,6 +579,7 @@ chmod 755 /uploads/gp /uploads/pdf /uploads/mscz /uploads/mxml
 - Verify file paths are under `FILES_PATH` or upload directories
 - Manually trigger a scan: `POST /api/v1/scan`
 - Check file extensions are `.gp`, `.gpx`, `.pdf`, `.mscz`, or `.musicxml`
+- A directory that cannot be read (for example, an offline network share) logs `Cannot read ...`. Its indexed files stay in the index until the directory is readable again
 
 ### Database locked errors
 
@@ -572,7 +587,7 @@ chmod 755 /uploads/gp /uploads/pdf /uploads/mscz /uploads/mxml
 database is locked
 ```
 
-Increase busy timeout or reduce concurrent operations. SQLite uses WAL mode for better concurrency.
+Each connection waits up to 5 seconds for the write lock. The error means that one write held the lock longer. Retry the request.
 
 ### MSCZ conversion fails on Linux
 

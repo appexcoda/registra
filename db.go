@@ -15,6 +15,7 @@ const (
 	dbConnMaxLifetime = 5 * time.Minute
 	dbConnMaxIdleTime = 30 * time.Second
 	dbBusyTimeout     = 5000
+	dbSchemaVersion   = 1
 	defaultPageSize   = 20
 	maxPageSize       = 100
 )
@@ -24,16 +25,13 @@ type DB struct {
 }
 
 func NewDB(dbPath string) (*DB, error) {
-	conn, err := sql.Open("sqlite", dbPath)
+	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(%d)&_txlock=immediate&_time_format=sqlite", dbPath, dbBusyTimeout)
+	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 
 	if _, err := conn.Exec("PRAGMA journal_mode=WAL"); err != nil {
-		return nil, err
-	}
-
-	if _, err := conn.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d", dbBusyTimeout)); err != nil {
 		return nil, err
 	}
 
@@ -82,23 +80,43 @@ CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
     content_rowid=id
 );
 
-CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN
+DROP TRIGGER IF EXISTS files_ai;
+DROP TRIGGER IF EXISTS files_ad;
+DROP TRIGGER IF EXISTS files_au;
+
+CREATE TRIGGER files_ai AFTER INSERT ON files BEGIN
     INSERT INTO files_fts(rowid, file_name, artist, title, subtitle)
     VALUES (new.id, new.file_name, new.artist, new.title, new.subtitle);
 END;
 
-CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
-    DELETE FROM files_fts WHERE rowid = old.id;
+CREATE TRIGGER files_ad AFTER DELETE ON files BEGIN
+    INSERT INTO files_fts(files_fts, rowid, file_name, artist, title, subtitle)
+    VALUES('delete', old.id, old.file_name, old.artist, old.title, old.subtitle);
 END;
 
-CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN
-    UPDATE files_fts
-    SET file_name=new.file_name, artist=new.artist, title=new.title, subtitle=new.subtitle
-    WHERE rowid=new.id;
+CREATE TRIGGER files_au AFTER UPDATE ON files BEGIN
+    INSERT INTO files_fts(files_fts, rowid, file_name, artist, title, subtitle)
+    VALUES('delete', old.id, old.file_name, old.artist, old.title, old.subtitle);
+    INSERT INTO files_fts(rowid, file_name, artist, title, subtitle)
+    VALUES (new.id, new.file_name, new.artist, new.title, new.subtitle);
 END;
 `
+	if _, err := db.conn.Exec(schema); err != nil {
+		return err
+	}
 
-	_, err := db.conn.Exec(schema)
+	var version int
+	if err := db.conn.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version >= dbSchemaVersion {
+		return nil
+	}
+
+	if _, err := db.conn.Exec(`INSERT INTO files_fts(files_fts) VALUES('rebuild')`); err != nil {
+		return err
+	}
+	_, err := db.conn.Exec(fmt.Sprintf("PRAGMA user_version = %d", dbSchemaVersion))
 	return err
 }
 
@@ -347,6 +365,9 @@ func (db *DB) searchFTS(text string, page, pageSize int, fileType string, artist
 		}
 		results = append(results, f)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	totalPages := (total + pageSize - 1) / pageSize
 
@@ -424,6 +445,9 @@ func (db *DB) searchLike(text string, page, pageSize int, fileType string, artis
 		}
 		results = append(results, f)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	totalPages := (total + pageSize - 1) / pageSize
 
@@ -464,6 +488,9 @@ func (db *DB) GetStats() (map[string]interface{}, error) {
 			continue
 		}
 		byType[fileType] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	stats["by_type"] = byType
 
