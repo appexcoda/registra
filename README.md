@@ -14,6 +14,7 @@ Built with Go and SQLite FTS5 for fast full-text search.
 - **HTTPS by default** with automatic self-signed certificate generation
 - **TOFU security model** for mobile clients
 - **QR code generation** for easy mobile app setup
+- **Web interface** (off by default, see `ENABLE_WEB`) for search, filter and download in a browser
 - **Rate limiting** per IP address
 - **Structured logging** with request IDs
 
@@ -56,6 +57,7 @@ go build -o registra
 | `PORT` | No | `8443` | HTTPS server port |
 | `LOG_LEVEL` | No | `info` | Logging level: `debug`, `info`, `warn`, `error` |
 | `API_KEY` | No | Auto-generated | API authentication key (see below) |
+| `ENABLE_WEB` | No | `false` | `true` turns the web interface on |
 
 ### Example Configuration
 
@@ -95,6 +97,23 @@ set PORT=8443
 registra.exe
 ```
 
+## Web Interface
+
+The web interface is off by default. Start Registra with `ENABLE_WEB=true` and open `https://<server-ip>:<port>/` in a browser. Accept the warning for the self-signed certificate.
+
+The page lists the indexed files and offers:
+
+- **Search** across file name, artist, title and subtitle. The search starts as you type.
+- **File type filter**: GP / GPX, PDF, MSCZ, MusicXML
+- **Artist and title filter**
+- **Pagination** with 20, 50 or 100 rows per page
+- **Download button** for each file
+- **Upload icon** with the tooltip "Uploaded" on each file that came from an upload directory
+
+The page, its styles, its script and its fonts are parts of the binary. The page loads nothing from the internet.
+
+The page uses the REST API of Registra. For that, Registra sets the cookie `registra_key` with the API key when the browser opens the page. The API accepts this cookie in addition to the two headers below.
+
 ## API Key Management
 
 Registra uses API keys for authentication. The key is determined in the following order:
@@ -116,6 +135,8 @@ curl -H "X-API-Key: your-api-key" https://192.168.1.100:8443/api/v1/health
 # Authorization header
 curl -H "Authorization: Bearer your-api-key" https://192.168.1.100:8443/api/v1/health
 ```
+
+The web interface passes the key in the cookie `registra_key`. See [Web Interface](#web-interface).
 
 ## SSL/TLS and Certificate Management
 

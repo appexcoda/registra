@@ -11,6 +11,8 @@ import (
 	"strings"
 )
 
+const webCookieName = "registra_key"
+
 type Auth struct {
 	apiKey string
 }
@@ -65,6 +67,8 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 			providedKey = strings.TrimPrefix(authHeader, "Bearer ")
 		} else if apiKeyHeader != "" {
 			providedKey = apiKeyHeader
+		} else if c, err := r.Cookie(webCookieName); err == nil {
+			providedKey = c.Value
 		}
 
 		if !constantTimeCompareKeys(providedKey, a.apiKey) {

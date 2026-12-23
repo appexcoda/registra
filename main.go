@@ -198,6 +198,28 @@ func main() {
 	mscorePath := getEnv("MSCORE", "")
 	handlers := NewHandlers(db, indexer, uploadPathGP, uploadPathPDF, uploadPathMSCZ, uploadPathMXML, mscorePath)
 
+	enableWeb := webEnabled()
+	AppLogger.Info("Web interface: %t", enableWeb)
+
+	r := newRouter(auth, handlers, enableWeb)
+
+	server := &http.Server{
+		Addr:         ":" + port,
+		Handler:      r,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 15 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+
+	if err := GenerateConnectionQR(mainIP, auth.GetKey(), port); err != nil {
+		AppLogger.Warn("Failed to generate QR code: %v", err)
+	}
+
+	AppLogger.Info("Starting HTTPS server on https://%s:%s", mainIP, port)
+	AppLogger.Error("Server error: %v", server.ListenAndServeTLS(certPath, keyPath))
+}
+
+func newRouter(auth *Auth, handlers *Handlers, web bool) *chi.Mux {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(60 * time.Second))
@@ -218,20 +240,11 @@ func main() {
 		r.Post("/mscz", handlers.ConvertMSCZ)
 	})
 
-	server := &http.Server{
-		Addr:         ":" + port,
-		Handler:      r,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
+	if web {
+		r.Handle("/*", NewWebHandler(auth.GetKey()))
 	}
 
-	if err := GenerateConnectionQR(mainIP, auth.GetKey(), port); err != nil {
-		AppLogger.Warn("Failed to generate QR code: %v", err)
-	}
-
-	AppLogger.Info("Starting HTTPS server on https://%s:%s", mainIP, port)
-	AppLogger.Error("Server error: %v", server.ListenAndServeTLS(certPath, keyPath))
+	return r
 }
 
 func validateUploadPaths(uploadGP, uploadPDF, uploadMSCZ, uploadMXML string, filesPaths []string) error {
